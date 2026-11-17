@@ -1726,7 +1726,9 @@ public class WifiNetworkFactory extends NetworkFactory {
                     mActiveSpecificNetworkRequest.getRequestorUid(),
                     mActiveSpecificNetworkRequestSpecifier,
                     WifiManager.STATUS_LOCAL_ONLY_CONNECTION_FAILURE_NOT_FOUND);
-            cleanupActiveRequest();
+            // Use the full teardown so that the client mode manager and the specific network
+            // request flag are released when no connected request is left.
+            teardownForActiveRequest();
             return;
         }
         if (triggerScanImmediately) {

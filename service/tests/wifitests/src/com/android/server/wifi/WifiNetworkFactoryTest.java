@@ -33,6 +33,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeTrue;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.anyList;
@@ -3975,6 +3976,85 @@ public class WifiNetworkFactoryTest extends WifiBaseTest {
         verify(mWifiMetrics, atLeastOnce()).incrementNetworkRequestApiNumConnectOnPrimaryIface();
 
         assertTrue(mWifiNetworkFactory.shouldHaveInternetCapabilities());
+    }
+
+    /**
+     * Verify that the client mode manager is released and auto-join is re-enabled when an
+     * auto-approved request times out scanning after the connected request was released.
+     */
+    @Test
+    public void testUserApprovedRequestScanTimeoutAfterConnectedRequestReleased()
+            throws Exception {
+        NetworkRequest connectedRequest = sendConnectedRequestAndUserApprovedRequest();
+
+        // Release the connected request while the auto-approved request is still scanning.
+        mWifiNetworkFactory.releaseNetworkFor(connectedRequest);
+        // The active request still needs auto-join disabled.
+        verify(mWifiConnectivityManager, never()).setSpecificNetworkRequestInProgress(false);
+        verify(mActiveModeWarden, never()).removeClientModeManager(any());
+
+        runUserApprovedScansUntilTimeout();
+
+        verify(mWifiConnectivityManager).setSpecificNetworkRequestInProgress(false);
+        verify(mActiveModeWarden).removeClientModeManager(any());
+    }
+
+    /**
+     * Verify that auto-join stays disabled when an auto-approved request times out scanning
+     * while another request is still connected.
+     */
+    @Test
+    public void testUserApprovedRequestScanTimeoutWhileConnectedRequestActive()
+            throws Exception {
+        sendConnectedRequestAndUserApprovedRequest();
+
+        runUserApprovedScansUntilTimeout();
+
+        verify(mWifiConnectivityManager, never()).setSpecificNetworkRequestInProgress(false);
+        verify(mActiveModeWarden, never()).removeClientModeManager(any());
+    }
+
+    // Connects a first request and then sends an auto-approved request for an access point
+    // that is not visible. Returns the connected request.
+    private NetworkRequest sendConnectedRequestAndUserApprovedRequest() throws Exception {
+        sendNetworkRequestAndSetupForConnectionStatus(TEST_SSID_1);
+        assertNotNull(mSelectedNetwork);
+        mWifiNetworkFactory.handleConnectionAttemptEnded(
+                WifiMetrics.ConnectionEvent.FAILURE_NONE, mSelectedNetwork, TEST_BSSID_1,
+                WifiMetricsProto.ConnectionEvent.FAILURE_REASON_UNKNOWN);
+        NetworkRequest connectedRequest = mNetworkRequest;
+
+        clearInvocations(mWifiConnectivityManager, mActiveModeWarden, mAlarmManager,
+                mWifiScanner);
+        mWifiNetworkFactory.setUserApprovedApp(TEST_PACKAGE_NAME_1, true);
+        PatternMatcher ssidPatternMatch =
+                new PatternMatcher(TEST_SSID_2, PatternMatcher.PATTERN_LITERAL);
+        Pair<MacAddress, MacAddress> bssidPatternMatch =
+                Pair.create(MacAddress.fromString("02:00:5e:12:34:56"),
+                        MacAddress.BROADCAST_ADDRESS);
+        attachWifiNetworkSpecifierAndAppInfo(
+                ssidPatternMatch, bssidPatternMatch,
+                WifiConfigurationTestUtil.createPskNetwork(), TEST_UID_1, TEST_PACKAGE_NAME_1,
+                new int[0]);
+        mWifiNetworkFactory.needNetworkFor(mNetworkRequest);
+        return connectedRequest;
+    }
+
+    // Delivers scan results without a match until the auto-approved request gives up.
+    private void runUserApprovedScansUntilTimeout() {
+        for (int i = 1; i <= WifiNetworkFactory.USER_APPROVED_SCAN_RETRY_MAX; i++) {
+            verify(mWifiScanner, times(i)).startScan(
+                    any(), any(), mScanListenerArgumentCaptor.capture(), any());
+            mScanListenerArgumentCaptor.getValue().onResults(mTestScanDatas);
+            if (i < WifiNetworkFactory.USER_APPROVED_SCAN_RETRY_MAX) {
+                verify(mAlarmManager, times(i)).set(eq(AlarmManager.ELAPSED_REALTIME_WAKEUP),
+                        anyLong(), any(), mPeriodicScanListenerArgumentCaptor.capture(), any());
+                mPeriodicScanListenerArgumentCaptor.getValue().onAlarm();
+            }
+        }
+        // No more scans are scheduled after the retry limit.
+        verify(mAlarmManager, times(WifiNetworkFactory.USER_APPROVED_SCAN_RETRY_MAX - 1)).set(
+                eq(AlarmManager.ELAPSED_REALTIME_WAKEUP), anyLong(), any(), any(), any());
     }
 
     private void sendNetworkRequestAndSetupForConnectionStatus() throws RemoteException {
