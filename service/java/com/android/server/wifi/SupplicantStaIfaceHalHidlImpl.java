@@ -62,6 +62,7 @@ import android.net.wifi.ScanResult;
 import android.net.wifi.SecurityParams;
 import android.net.wifi.WifiAnnotations.WifiStandard;
 import android.net.wifi.WifiConfiguration;
+import android.net.wifi.WifiSignalPollResults;
 import android.net.wifi.WifiSsid;
 import android.os.Handler;
 import android.os.IHwBinder.DeathRecipient;
@@ -472,6 +473,13 @@ public class SupplicantStaIfaceHalHidlImpl implements ISupplicantStaIfaceHal {
             Log.e(TAG, "Failed to create vendor setupiface");
 
         return true;
+    }
+
+    @Override
+    public boolean isIfaceSetup(@NonNull String ifaceName) {
+        synchronized (mLock) {
+            return getStaIface(ifaceName) != null;
+        }
     }
 
     /**
@@ -2965,7 +2973,7 @@ public class SupplicantStaIfaceHalHidlImpl implements ISupplicantStaIfaceHal {
         String macAddressStr = getMacAddress(ifaceName);
         try {
             if (!mPmkCacheManager.add(MacAddress.fromString(macAddressStr),
-                    networkId, null, expirationTimeInSec, serializedEntry)) {
+                    networkId, null, expirationTimeInSec, serializedEntry, null)) {
                 Log.w(TAG, "Cannot add PMK cache for " + ifaceName);
             }
         } catch (IllegalArgumentException ex) {
@@ -4011,6 +4019,13 @@ public class SupplicantStaIfaceHalHidlImpl implements ISupplicantStaIfaceHal {
         }
 
         return currentConfig.getNetworkSelectionStatus().getCandidateSecurityParams();
+    }
+
+    public byte[] getPmkid(@NonNull MacAddress bssid) {
+        synchronized (mLock) {
+            if (mPmkCacheManager == null) return null;
+            return mPmkCacheManager.getPmkid(bssid);
+        }
     }
 
     /**

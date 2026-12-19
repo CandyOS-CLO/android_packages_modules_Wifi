@@ -89,12 +89,14 @@ import android.util.Pair;
 import androidx.test.InstrumentationRegistry;
 import androidx.test.filters.SmallTest;
 
+import com.android.modules.utils.ParceledListSlice;
 import com.android.modules.utils.build.SdkLevel;
 import com.android.server.wifi.Clock;
 import com.android.server.wifi.DeviceConfigFacade;
 import com.android.server.wifi.FakeWifiLog;
 import com.android.server.wifi.FrameworkFacade;
 import com.android.server.wifi.MockResources;
+import com.android.server.wifi.ScanRequestProxy;
 import com.android.server.wifi.ScanResults;
 import com.android.server.wifi.WifiBaseTest;
 import com.android.server.wifi.WifiGlobals;
@@ -110,6 +112,9 @@ import com.android.wifi.resources.R;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.MockitoSession;
+import org.mockito.quality.Strictness;
+import com.android.dx.mockito.inline.extended.ExtendedMockito;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
@@ -165,6 +170,7 @@ public class WifiScanningServiceTest extends WifiBaseTest {
     @Mock LastCallerInfoManager mLastCallerInfoManager;
     @Mock DeviceConfigFacade mDeviceConfigFacade;
     @Mock WifiGlobals mWifiGlobals;
+    @Mock ScanRequestProxy mScanRequestProxy;
     PresetKnownBandsChannelHelper mChannelHelper0;
     PresetKnownBandsChannelHelper mChannelHelper1;
     TestLooper mLooper;
@@ -240,6 +246,9 @@ public class WifiScanningServiceTest extends WifiBaseTest {
                 anyInt(), eq(Binder.getCallingUid())))
                 .thenReturn(PERMISSION_GRANTED);
         when(mWifiInjector.getLastCallerInfoManager()).thenReturn(mLastCallerInfoManager);
+        when(mWifiInjector.getScanRequestProxy()).thenReturn(mScanRequestProxy);
+        when(mScanRequestProxy.shouldSuppressScanDueToLowLatencyD2d(anyInt(), anyBoolean()))
+                .thenReturn(false);
         // Defaulting apps to target SDK level that's prior to U. This is needed to test for
         // backward compatibility of API changes.
         when(mWifiPermissionsUtil.isTargetSdkLessThan(any(),
@@ -1002,6 +1011,57 @@ public class WifiScanningServiceTest extends WifiBaseTest {
         verify(mBatteryStats, never()).reportWifiScanStoppedFromSource(eq(workSource));
         verify(mWifiScannerImpl0, never()).startSingleScan(any(WifiNative.ScanSettings.class),
                 any(WifiNative.ScanEventHandler.class));
+    }
+
+    /**
+     * Verify that single scan request from a private compute core (PCC) app with vendor IEs is
+     * failed if the caller doesn't have NETWORK_STACK permission.
+     */
+    @Test
+    public void sendSingleScanRequestWithVendorIesFromPccAppWithoutNetworkStack_fails()
+            throws Exception {
+        assumeTrue(SdkLevel.isAtLeastC());
+        MockitoSession session = ExtendedMockito.mockitoSession()
+                .mockStatic(android.os.Process.class)
+                .strictness(Strictness.LENIENT)
+                .startMocking();
+        try {
+            when(android.os.Process.isPrivateComputeCoreUid(anyInt())).thenReturn(true);
+            WifiScanner.ScanSettings requestSettings = createRequest(WifiScanner.WIFI_BAND_BOTH, 0,
+                    0, 20, WifiScanner.REPORT_EVENT_AFTER_EACH_SCAN);
+            requestSettings.type = WifiScanner.SCAN_TYPE_LOW_LATENCY;
+            List<ScanResult.InformationElement> vendorIesList = new ArrayList<>();
+            ScanResult.InformationElement vendorIe = new ScanResult.InformationElement(221, 0,
+                    new byte[]{0x00, 0x50, (byte) 0xf2, 0x08, 0x11, 0x22, 0x33});
+            vendorIesList.add(vendorIe);
+            requestSettings.setVendorIes(vendorIesList);
+
+            int testUid = Binder.getCallingUid();
+            WorkSource workSource = new WorkSource(testUid);
+
+            when(mContext.checkPermission(
+                    eq(Manifest.permission.NETWORK_STACK), anyInt(), eq(testUid)))
+                    .thenReturn(PERMISSION_DENIED);
+
+            startServiceAndLoadDriver();
+
+            TestClient client = new TestClient();
+            mWifiScanningServiceImpl.startScan(client.listener, requestSettings, workSource,
+                    TEST_PACKAGE_NAME, TEST_FEATURE_ID);
+            mLooper.dispatchAll();
+
+            client.verifyFailedResponse(
+                    WifiScanner.REASON_INVALID_REQUEST, "bad request");
+            assertDumpContainsCallbackLog("singleScanInvalidRequest", "bad request");
+
+            verify(mWifiMetrics, never()).incrementOneshotScanCount();
+            verify(mWifiMetrics).incrementScanReturnEntry(
+                    WifiMetricsProto.WifiLog.SCAN_FAILURE_INVALID_CONFIGURATION, 1);
+            verify(mWifiScannerImpl0, never()).startSingleScan(any(WifiNative.ScanSettings.class),
+                    any(WifiNative.ScanEventHandler.class));
+        } finally {
+            session.finishMocking();
+        }
     }
 
     /**
@@ -2404,6 +2464,86 @@ public class WifiScanningServiceTest extends WifiBaseTest {
     }
 
     /**
+     * Do a background scan for a band and verify onFullResults behavior.
+     */
+    @Test
+    public void sendBackgroundScanBandRequestWithFullScanResults() throws Exception {
+        WifiScanner.ScanSettings requestSettings = createRequest(WifiScanner.WIFI_BAND_BOTH, 30000,
+                0, 20, WifiScanner.REPORT_EVENT_AFTER_EACH_SCAN);
+        WifiNative.ScanSettings nativeSettings = new NativeScanSettingsBuilder()
+                .withBasePeriod(30000)
+                .withMaxApPerScan(MAX_AP_PER_SCAN)
+                .withMaxScansToCache(BackgroundScanScheduler.DEFAULT_MAX_SCANS_TO_BATCH)
+                .addBucketWithBand(30000, WifiScanner.REPORT_EVENT_AFTER_EACH_SCAN,
+                        WifiScanner.WIFI_BAND_BOTH)
+                .build();
+        startServiceAndLoadDriver();
+
+        TestClient client = new TestClient();
+        InOrder order = inOrder(client.listener, mWifiScannerImpl0);
+
+        when(mWifiScannerImpl0.startBatchedScan(any(WifiNative.ScanSettings.class),
+                        any(WifiNative.ScanEventHandler.class))).thenReturn(true);
+
+        client.sendBackgroundScanRequest(requestSettings, null);
+        client.verifyLinkedToDeath();
+        mLooper.dispatchAll();
+
+        expectSuccessfulBackgroundScanWithFullScanResults(order, nativeSettings,
+                ScanResults.create(0, WifiScanner.WIFI_BAND_BOTH, 2412, 2450, 5160, 5175),
+                client.listener);
+        client.verifySuccessfulResponse();
+        verifyNoMoreInteractions(client.listener);
+    }
+
+    /**
+     * Do multiple background scans and verify onFullResults behavior for multiple clients.
+     * This ensures that each client receives exactly one callback with their respective filtered results.
+     */
+    @Test
+    public void sendMultipleBackgroundScanRequestsWithFullScanResults() throws Exception {
+        WifiScanner.ScanSettings requestSettings1 = createRequest(WifiScanner.WIFI_BAND_BOTH, 30000,
+                0, 20, WifiScanner.REPORT_EVENT_AFTER_EACH_SCAN | WifiScanner.REPORT_EVENT_FULL_SCAN_RESULT);
+        WifiScanner.ScanSettings requestSettings2 = createRequest(WifiScanner.WIFI_BAND_5_GHZ, 30000,
+                0, 20, WifiScanner.REPORT_EVENT_AFTER_EACH_SCAN | WifiScanner.REPORT_EVENT_FULL_SCAN_RESULT);
+
+        startServiceAndLoadDriver();
+
+        TestClient client1 = new TestClient();
+        TestClient client2 = new TestClient();
+
+        when(mWifiScannerImpl0.startBatchedScan(any(WifiNative.ScanSettings.class),
+                        any(WifiNative.ScanEventHandler.class))).thenReturn(true);
+
+        client1.sendBackgroundScanRequest(requestSettings1, null);
+        client2.sendBackgroundScanRequest(requestSettings2, null);
+        mLooper.dispatchAll();
+
+        ArgumentCaptor<WifiNative.ScanEventHandler> scanEventHandlerCaptor =
+                ArgumentCaptor.forClass(WifiNative.ScanEventHandler.class);
+        verify(mWifiScannerImpl0, atLeastOnce()).startBatchedScan(any(), scanEventHandlerCaptor.capture());
+        WifiNative.ScanEventHandler eventHandler = scanEventHandlerCaptor.getValue();
+
+        ScanResults results = ScanResults.create(0, WifiScanner.WIFI_BAND_BOTH, 2412, 2450, 5160, 5175);
+
+        eventHandler.onFullScanResults(Arrays.asList(results.getRawScanResults()), 1);
+        mLooper.dispatchAll();
+
+        // Verify onFullResults is called exactly once for each client
+        ArgumentCaptor<ParceledListSlice<ScanResult>> captor1 =
+                ArgumentCaptor.forClass(ParceledListSlice.class);
+        verify(client1.listener, times(1)).onFullResults(captor1.capture());
+        // client1 requested WIFI_BAND_BOTH, so it should get all 4 results
+        assertEquals(4, captor1.getValue().getList().size());
+
+        ArgumentCaptor<ParceledListSlice<ScanResult>> captor2 =
+                ArgumentCaptor.forClass(ParceledListSlice.class);
+        verify(client2.listener, times(1)).onFullResults(captor2.capture());
+        // client2 requested WIFI_BAND_5_GHZ, so it should get only 5160 and 5175 (2 results)
+        assertEquals(2, captor2.getValue().getList().size());
+    }
+
+    /**
      * Do a background scan for a list of channels and verify that it is successful.
      */
     @Test
@@ -2493,6 +2633,26 @@ public class WifiScanningServiceTest extends WifiBaseTest {
         when(mWifiScannerImpl0.getLatestBatchedScanResults(anyBoolean())).thenReturn(scanDatas);
         eventHandler.onScanStatus(WifiNative.WIFI_SCAN_RESULTS_AVAILABLE);
         mLooper.dispatchAll();
+    }
+
+    private void expectSuccessfulBackgroundScanWithFullScanResults(InOrder order,
+            WifiNative.ScanSettings nativeSettings, ScanResults results,
+            IWifiScannerListener.Stub listener) throws Exception {
+        WifiNative.ScanEventHandler eventHandler = verifyStartBackgroundScan(order, nativeSettings);
+        WifiScanner.ScanData[] scanDatas = new WifiScanner.ScanData[1];
+        scanDatas[0] = results.getScanData();
+        eventHandler.onFullScanResults(Arrays.asList(results.getRawScanResults()), 1);
+        mLooper.dispatchAll();
+        // Verify onFullResults is called exactly once with all results
+        ArgumentCaptor<ParceledListSlice<ScanResult>> captor =
+                ArgumentCaptor.forClass(ParceledListSlice.class);
+        verify(listener, times(1)).onFullResults(captor.capture());
+        assertEquals(results.getRawScanResults().length, captor.getValue().getList().size());
+
+        when(mWifiScannerImpl0.getLatestBatchedScanResults(anyBoolean())).thenReturn(scanDatas);
+        eventHandler.onScanStatus(WifiNative.WIFI_SCAN_RESULTS_AVAILABLE);
+        mLooper.dispatchAll();
+        verify(listener).onResults(any());
     }
 
     private void expectHwPnoScan(InOrder order, IWifiScannerListener.Stub listener,
@@ -4181,5 +4341,66 @@ public class WifiScanningServiceTest extends WifiBaseTest {
         client.verifyFailedResponse(
                 WifiScanner.REASON_ABORT,
                 "Scan aborted");
+    }
+
+    /**
+     * Verify that scan requests are suppressed when shouldSuppressScanDueToLowLatencyD2d
+     * returns true.
+     */
+    @Test
+    public void testStartScanSuppressed() throws Exception {
+        startServiceAndLoadDriver();
+        when(mScanRequestProxy.shouldSuppressScanDueToLowLatencyD2d(anyInt(), anyBoolean()))
+                .thenReturn(true);
+
+        TestClient client = new TestClient();
+        WifiScanner.ScanSettings settings = createRequest(WifiScanner.WIFI_BAND_BOTH, 0,
+                0, 20, WifiScanner.REPORT_EVENT_AFTER_EACH_SCAN);
+        mWifiScanningServiceImpl.startScan(client.listener, settings, null, TEST_PACKAGE_NAME,
+                TEST_FEATURE_ID);
+        mLooper.dispatchAll();
+
+        client.verifyFailedResponse(WifiScanner.REASON_UNSPECIFIED, "Low latency D2D scan");
+    }
+
+    /**
+     * Verify that background scan requests are suppressed when shouldSuppressScanDueToLowLatencyD2d
+     * returns true.
+     */
+    @Test
+    public void testStartBackgroundScanSuppressed() throws Exception {
+        startServiceAndLoadDriver();
+        when(mScanRequestProxy.shouldSuppressScanDueToLowLatencyD2d(anyInt(), anyBoolean()))
+                .thenReturn(true);
+
+        TestClient client = new TestClient();
+        mWifiScanningServiceImpl.startBackgroundScan(client.listener, generateValidScanSettings(),
+                null, TEST_PACKAGE_NAME, TEST_FEATURE_ID);
+        mLooper.dispatchAll();
+
+        client.verifyFailedResponse(WifiScanner.REASON_UNSPECIFIED, "Low latency D2D scan");
+    }
+
+    /**
+     * Verify that PNO scan requests are suppressed when shouldSuppressScanDueToLowLatencyD2d
+     * returns true.
+     */
+    @Test
+    public void testStartPnoScanSuppressed() throws Exception {
+        startServiceAndLoadDriver();
+        when(mScanRequestProxy.shouldSuppressScanDueToLowLatencyD2d(anyInt(), anyBoolean()))
+                .thenReturn(true);
+
+        TestClient client = new TestClient();
+        ScanResults scanResults = createScanResultsForPno();
+        Pair<WifiScanner.ScanSettings, WifiNative.ScanSettings> scanSettings =
+                createScanSettingsForHwPno();
+        Pair<WifiScanner.PnoSettings, WifiNative.PnoSettings> pnoSettings =
+                createPnoSettings(scanResults);
+
+        client.sendPnoScanRequest(scanSettings.first, pnoSettings.first);
+        mLooper.dispatchAll();
+
+        client.verifyFailedResponse(WifiScanner.REASON_UNSPECIFIED, "Low latency D2D scan");
     }
 }

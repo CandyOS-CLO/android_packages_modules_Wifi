@@ -27,6 +27,7 @@ import android.net.wifi.WifiConfiguration;
 import android.net.wifi.WifiConfiguration.NetworkSelectionStatus;
 import android.net.wifi.WifiConfiguration.NetworkSelectionStatus.DisableReasonInfo;
 import android.net.wifi.WifiConfiguration.NetworkSelectionStatus.NetworkSelectionDisableReason;
+import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiSsid;
 import android.util.ArrayMap;
 import android.util.ArraySet;
@@ -121,7 +122,7 @@ public class WifiBlocklistMonitor {
     private static final int[] FAILURE_COUNT_DISABLE_THRESHOLD = new int[NUMBER_REASON_CODES];
     private boolean mFailureCountDisableThresholdArrayInitialized = false;
     private static final long ABNORMAL_DISCONNECT_RESET_TIME_MS = TimeUnit.HOURS.toMillis(3);
-    private static final int MIN_RSSI_DIFF_TO_UNBLOCK_BSSID = 5;
+    private static final int MIN_RSSI_DIFF_TO_UNBLOCK_BSSID = 10;
     @VisibleForTesting
     public static final int NUM_CONSECUTIVE_FAILURES_PER_NETWORK_EXP_BACKOFF = 5;
     private static final String TAG = "WifiBlocklistMonitor";
@@ -136,6 +137,7 @@ public class WifiBlocklistMonitor {
     private final WifiMetrics mWifiMetrics;
     private final WifiPermissionsUtil mWifiPermissionsUtil;
     private ScanRequestProxy mScanRequestProxy;
+    private ActiveModeWarden mActiveModeWarden;
     private final Map<Integer, BssidDisableReason> mBssidDisableReasons =
             buildBssidDisableReasons();
     private final SparseArray<DisableReasonInfo> mDisableReasonInfo;
@@ -250,6 +252,11 @@ public class WifiBlocklistMonitor {
     /** Sets the ScanRequestProxy **/
     public void setScanRequestProxy(ScanRequestProxy scanRequestProxy) {
         mScanRequestProxy = scanRequestProxy;
+    }
+
+    /** Sets the ActiveModeWarden **/
+    public void setActiveModeWarden(ActiveModeWarden activeModeWarden) {
+        mActiveModeWarden = activeModeWarden;
     }
 
     /**
@@ -757,6 +764,9 @@ public class WifiBlocklistMonitor {
      * @param ssid
      */
     public void handleNetworkRemoved(@NonNull String ssid) {
+        if (ssid == null) {
+            return;
+        }
         clearBssidBlocklistForSsid(ssid);
         mWifiScoreCard.resetBssidBlocklistStreakForSsid(ssid);
     }
@@ -789,6 +799,23 @@ public class WifiBlocklistMonitor {
      * Clears the blocklist for BSSIDs associated with the input SSID only.
      * @param ssid
      */
+    private void updateFirmwareRoamingConfiguration() {
+        if (mActiveModeWarden == null) {
+            return;
+        }
+        Set<String> connectedSsids = new ArraySet<>();
+        Set<String> connectedBssids = new ArraySet<>();
+        for (ClientModeManager clientModeManager :
+                mActiveModeWarden.getInternetConnectivityClientModeManagers()) {
+            if (clientModeManager.isConnected()) {
+                WifiInfo wifiInfo = clientModeManager.getConnectionInfo();
+                connectedSsids.add(wifiInfo.getSSID());
+                connectedBssids.add(wifiInfo.getBSSID());
+            }
+        }
+        updateFirmwareRoamingConfiguration(connectedSsids, connectedBssids);
+    }
+
     @Keep
     public void clearBssidBlocklistForSsid(@NonNull String ssid) {
         int prevSize = mBssidStatusMap.size();
@@ -808,6 +835,7 @@ public class WifiBlocklistMonitor {
         if (diff > 0) {
             localLog(TAG + " clearBssidBlocklistForSsid: SSID=" + ssid
                     + ", num BSSIDs cleared=" + diff);
+            updateFirmwareRoamingConfiguration();
         }
     }
 
@@ -823,6 +851,7 @@ public class WifiBlocklistMonitor {
             mBssidStatusMap.clear();
             localLog(TAG + " clearBssidBlocklist: num BSSIDs cleared="
                     + (prevSize - mBssidStatusMap.size()));
+            updateFirmwareRoamingConfiguration();
         }
         mDisabledSsids.clear();
     }
@@ -843,23 +872,6 @@ public class WifiBlocklistMonitor {
         return (int) mBssidStatusMap.values().stream()
                 .filter(entry -> entry.isInBlocklist && ssids.contains(entry.ssid))
                 .count();
-    }
-
-    /**
-     * Overloaded version of updateAndGetBssidBlocklist.
-     * Accepts a @Nullable String ssid as input, and updates the firmware roaming
-     * configuration if the blocklist for the input ssid has been changed.
-     * @param ssids set of ssids to update firmware roaming configuration for.
-     * @return Set of BSSIDs currently in the blocklist
-     */
-    public Set<String> updateAndGetBssidBlocklistForSsids(@NonNull Set<String> ssids,
-            @NonNull Set<String> connectedBssids) {
-        int numBefore = getNumBlockedBssidsForSsids(ssids);
-        Set<String> bssidBlocklist = updateAndGetBssidBlocklist();
-        if (getNumBlockedBssidsForSsids(ssids) != numBefore) {
-            updateFirmwareRoamingConfiguration(ssids, connectedBssids);
-        }
-        return bssidBlocklist;
     }
 
     /**
@@ -891,14 +903,22 @@ public class WifiBlocklistMonitor {
      * @param scanDetails
      * @return the list of networkId for which BSSIDs were re-enabled.
      */
-    public @NonNull List<Integer> tryEnablingBlockedBssids(List<ScanDetail> scanDetails) {
+    public @NonNull List<Integer> tryEnablingBlockedBssids(List<ScanDetail> scanDetails,
+            @NonNull Set<String> connectedBssids) {
         if (scanDetails == null) {
             return Collections.EMPTY_LIST;
         }
         Set<Integer> networkEnabled = new ArraySet<>();
         for (ScanDetail scanDetail : scanDetails) {
             ScanResult scanResult = scanDetail.getScanResult();
-            if (scanResult == null) {
+            if (scanResult == null || scanResult.level == 0) {
+                continue;
+            }
+            if (connectedBssids.contains(scanResult.BSSID)) {
+                if (mVerboseLoggingEnabled) {
+                    Log.v(TAG, "Skipping connected BSSID: " + scanResult.BSSID
+                            + " with level: " + scanResult.level);
+                }
                 continue;
             }
             BssidStatus status = mBssidStatusMap.get(scanResult.BSSID);
@@ -914,7 +934,8 @@ public class WifiBlocklistMonitor {
                     status.lastRssi < sufficientRssi && scanResult.level >= sufficientRssi;
             boolean goodRssiBreached = status.lastRssi < goodRssi && scanResult.level >= goodRssi;
             if (rssiMinDiffAchieved && (sufficientRssiBreached || goodRssiBreached)) {
-                removeFromBlocklist(status.bssid, "rssi significantly improved");
+                removeFromBlocklist(status.bssid, "rssi significantly improved, new rssi: "
+                + scanResult.level);
                 for (String affiliatedBssid : getAffiliatedBssids(status.bssid)) {
                     removeFromBlocklist(affiliatedBssid, "rssi significantly improved");
                 }
