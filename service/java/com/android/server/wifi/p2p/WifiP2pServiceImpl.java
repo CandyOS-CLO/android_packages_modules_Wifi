@@ -5774,6 +5774,11 @@ public class WifiP2pServiceImpl extends IWifiP2pManager.Stub {
                             if (addr != null) {
                                 setWifiP2pInfoOnGroupFormation(addr.getHostAddress());
                             }
+                            // EAPOL-Key provides the static IPv4 configuration, so the
+                            // DHCP pre/post actions that normally restore P2P power save
+                            // are not invoked. Enable power save after the static
+                            // configuration has been received.
+                            mWifiNative.setP2pPowerSave(mGroup.getInterface(), true);
                         }
                         if (isP2pGcNetworkAgentEnabled()) {
                             // Assumes mGroup is not null and this is not a group owner.
