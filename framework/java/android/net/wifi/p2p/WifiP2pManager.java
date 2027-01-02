@@ -3396,6 +3396,7 @@ public class WifiP2pManager {
     }
 
     /** @hide */
+    @Hide
     public void setWFDR2Info(
             @NonNull Channel c, @NonNull WifiP2pWfdInfo wfdInfo,
             @Nullable ActionListener listener) {

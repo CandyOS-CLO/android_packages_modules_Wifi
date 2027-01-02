@@ -1300,6 +1300,7 @@ public final class SoftApConfiguration implements Parcelable {
      *
      * @hide
      */
+    @Hide
     @Nullable
     public String getOweTransIfaceName() {
       return mOweTransIfaceName;
@@ -2406,6 +2407,7 @@ public final class SoftApConfiguration implements Parcelable {
          *
          * @hide
          */
+        @Hide
         @NonNull
         public Builder setOweTransIfaceName(@Nullable String oweTransIfaceName) {
             mOweTransIfaceName = oweTransIfaceName;

@@ -1177,6 +1177,7 @@ public class WifiConfiguration implements Parcelable {
      * 2GHz + 5GHz Dual band.
      * @hide
      */
+    @Hide
     public static final int AP_BAND_DUAL = 3;
 
     /**
